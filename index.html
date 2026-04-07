@@ -1,0 +1,1254 @@
+import { useState, useMemo, useEffect, useRef, useCallback } from “react”;
+
+// ╔══════════════════════════════════════════════════════════════╗
+// ║  GPON DIGITAL TWIN  —  VSEBA v3.1  (Topoloji + ONT Detay)  ║
+// ╚══════════════════════════════════════════════════════════════╝
+
+const ONTStatus = { ACTIVE:“ACTIVE”, ALARM:“ALARM”, OFFLINE:“OFFLINE”, DEGRADED:“DEGRADED”, UNKNOWN:“UNKNOWN” };
+const PONTechnology = { GPON:“GPON”, XGSPON:“XGS-PON” };
+
+// ══════════════════════════════════════════════════════════════
+// DESIGN TOKENS
+// ══════════════════════════════════════════════════════════════
+const T = {
+bg0:”#060a0e”, bg1:”#0a0f15”, bg2:”#0d1520”, bg3:”#111d2a”, bg4:”#162030”,
+border:”#1a2a3a”,
+accent:”#00ff9d”, accentDim:”#00ff9d18”, accentMid:”#00ff9d44”,
+danger:”#ff2244”, dangerDim:”#ff224418”,
+warn:”#ffaa00”,   warnDim:”#ffaa0018”,
+info:”#3399ff”,   infoDim:”#3399ff18”,
+purple:”#aa66ff”, purpleDim:”#aa66ff18”,
+text0:”#e8f4ff”,  text1:”#c8d8e8”, text2:”#7a9ab8”, text3:”#3a5a7a”,
+font:”‘IBM Plex Mono’,‘Courier New’,monospace”,
+};
+
+const STATUS_CFG = {
+[ONTStatus.ACTIVE]:  {label:“Aktif”,      bg:T.accentDim, border:T.accent, text:T.accent,  dot:T.accent},
+[ONTStatus.ALARM]:   {label:“Alarm”,      bg:T.dangerDim, border:T.danger, text:”#ff5577”, dot:T.danger},
+[ONTStatus.OFFLINE]: {label:“Çevrimdışı”, bg:”#22222218”, border:”#555”,   text:”#777”,    dot:”#555”},
+[ONTStatus.DEGRADED]:{label:“Düşük”,      bg:T.warnDim,   border:T.warn,   text:”#ffcc44”, dot:T.warn},
+[ONTStatus.UNKNOWN]: {label:“Bilinmiyor”, bg:”#11111118”, border:”#444”,   text:”#666”,    dot:”#444”},
+};
+
+const VENDOR_COLOR = {
+“TP-LINK”:T.accent, “ZYXEL”:T.info, “TEJAS”:T.warn,
+“SERCOMM”:T.purple, “ALCATEL”:”#ff8800”, “HUAWEI”:”#ff4400”,
+};
+const vColor = v => VENDOR_COLOR[v] || T.text2;
+const INP = {background:T.bg1,border:`1px solid ${T.border}`,color:T.text1,padding:“6px 10px”,borderRadius:4,fontSize:11,fontFamily:T.font,outline:“none”};
+
+// ══════════════════════════════════════════════════════════════
+// OLT ADI PARSE
+// ══════════════════════════════════════════════════════════════
+const PLATE_CITY = {
+“01”:“Adana”,“02”:“Adıyaman”,“03”:“Afyon”,“04”:“Ağrı”,“05”:“Amasya”,
+“06”:“Ankara”,“07”:“Antalya”,“08”:“Artvin”,“09”:“Aydın”,“10”:“Balıkesir”,
+“11”:“Bilecik”,“12”:“Bingöl”,“13”:“Bitlis”,“14”:“Bolu”,“15”:“Burdur”,
+“16”:“Bursa”,“17”:“Çanakkale”,“18”:“Çankırı”,“19”:“Çorum”,“20”:“Denizli”,
+“21”:“Diyarbakır”,“22”:“Edirne”,“23”:“Elazığ”,“24”:“Erzincan”,“25”:“Erzurum”,
+“26”:“Eskişehir”,“27”:“Gaziantep”,“28”:“Giresun”,“29”:“Gümüşhane”,“30”:“Hakkari”,
+“31”:“Hatay”,“32”:“Isparta”,“33”:“Mersin”,“34”:“İstanbul”,“35”:“İzmir”,
+“36”:“Kars”,“37”:“Kastamonu”,“38”:“Kayseri”,“39”:“Kırklareli”,“40”:“Kırşehir”,
+“41”:“Kocaeli”,“42”:“Konya”,“43”:“Kütahya”,“44”:“Malatya”,“45”:“Manisa”,
+“46”:“Kahramanmaraş”,“47”:“Mardin”,“48”:“Muğla”,“49”:“Muş”,“50”:“Nevşehir”,
+“51”:“Niğde”,“52”:“Ordu”,“53”:“Rize”,“54”:“Sakarya”,“55”:“Samsun”,
+“56”:“Siirt”,“57”:“Sinop”,“58”:“Sivas”,“59”:“Tekirdağ”,“60”:“Tokat”,
+“61”:“Trabzon”,“62”:“Tunceli”,“63”:“Şanlıurfa”,“64”:“Uşak”,“65”:“Van”,
+“66”:“Yozgat”,“67”:“Zonguldak”,“68”:“Aksaray”,“69”:“Bayburt”,“70”:“Karaman”,
+“71”:“Kırıkkale”,“72”:“Batman”,“73”:“Şırnak”,“74”:“Bartın”,“75”:“Ardahan”,
+“76”:“Iğdır”,“77”:“Yalova”,“78”:“Karabük”,“79”:“Kilis”,“80”:“Osmaniye”,
+“81”:“Düzce”,“99”:“İstanbul (Anadolu)”,
+};
+
+function parseOLTName(name) {
+const m = name.match(/^SBA_(\d+)(.+?)*((?:EDC|ZYX|TPL|ZYX16)\d+)*GPON(\d+)$/i);
+if (m) return { plate:m[1], ilce:m[2].replace(/*/g,” “), santral:m[3], gponNo:parseInt(m[4]), technology:PONTechnology.GPON };
+const parts = name.split(”*”);
+return { plate:parts[1]||”??”, ilce:parts.slice(2,-2).join(” “)||name, santral:parts[parts.length-2]||”?”, gponNo:parseInt((name.match(/GPON(\d+)/i)||[])[1])||1, technology:PONTechnology.GPON };
+}
+
+// Seri no’dan deterministik port ataması (1-64 arası)
+function portFromSerial(seriNo, maxPort=64) {
+let h = 5381;
+for (let i = 0; i < seriNo.length; i++) h = ((h << 5) + h) ^ seriNo.charCodeAt(i);
+return (Math.abs(h) % maxPort) + 1;
+}
+
+// OLT adından max port sayısını tahmin et
+function maxPortFromOLTName(name) {
+if (/EDC64/i.test(name)) return 64;
+if (/ZYX32/i.test(name)) return 32;
+if (/ZYX16/i.test(name)) return 16;
+if (/TPL16/i.test(name)) return 16;
+return 32;
+}
+
+// ══════════════════════════════════════════════════════════════
+// EXCEL PARSE — VSEBA FORMATI
+// Kolonlar: Olt Adi | OLT Port No | ONT Seri No | (boş) | Ont Model | Ont Marka | Hizmet No
+// NOT: OLT Port No kolonu Excel’de =RANDBETWEEN() formülü içeriyor,
+//      bu nedenle gerçek port numarası seri no hash’inden üretilir.
+// ══════════════════════════════════════════════════════════════
+function parseVSEBAExcel(rows) {
+const header = rows[0].map(c => String(c||””).toLowerCase().trim());
+
+const findCol = (keys) => {
+for (const k of keys) { const i = header.indexOf(k); if (i>=0) return i; }
+for (const k of keys) { const i = header.findIndex(h=>h.includes(k)); if (i>=0) return i; }
+return -1;
+};
+
+const colOLT    = findCol([“olt adi”,“olt_adi”,“olt adı”,“olt”]);
+const colPort   = findCol([“olt port no”,“port no”,“port”]);
+const colSeri   = findCol([“ont seri no”,“seri no”,“serialnumber”,“serial”]);
+const colModel  = findCol([“ont model”,“model”]);
+const colMarka  = findCol([“ont marka”,“marka”,“vendor”]);
+const colHizmet = findCol([“hizmet no”,“hizmetno”,“service no”]);
+
+if (colOLT < 0 || colSeri < 0) throw new Error(`Kolon tanınamadı. Başlıklar: ${header.join(", ")}`);
+
+const oltMap = new Map();
+const ontList = [];
+let skipped = 0;
+let portFromExcel = 0; // kaç satırda gerçek port no var
+
+for (let i = 1; i < rows.length; i++) {
+const r = rows[i];
+if (!r || r.every(c => c==null || c===””)) continue;
+
+```
+const oltName = colOLT>=0 ? String(r[colOLT]||"").trim() : "";
+const seriNo  = colSeri>=0 ? String(r[colSeri]||"").trim() : "";
+const model   = colModel>=0 ? String(r[colModel]||"").trim() : "Bilinmiyor";
+const marka   = colMarka>=0 ? String(r[colMarka]||"").trim() : "Bilinmiyor";
+const hizmet  = colHizmet>=0 ? String(r[colHizmet]||"").trim() : "";
+
+if (!oltName || !seriNo) { skipped++; continue; }
+
+// Port numarası — gerçek sayı varsa kullan, formülse hash
+let portNo = 0;
+let portIsReal = false;
+if (colPort >= 0) {
+  const raw = r[colPort];
+  const rawStr = String(raw||"");
+  // Formül değilse ve sayısal ise gerçek port
+  if (!rawStr.startsWith("=") && rawStr.trim() !== "") {
+    const num = parseInt(rawStr);
+    if (!isNaN(num) && num > 0 && num <= 128) { portNo = num; portIsReal = true; portFromExcel++; }
+  }
+}
+if (!portIsReal) {
+  // Seri no hash ile deterministik port ataması
+  const maxPort = maxPortFromOLTName(oltName);
+  portNo = portFromSerial(seriNo, maxPort);
+}
+
+if (!oltMap.has(oltName)) {
+  const info = parseOLTName(oltName);
+  oltMap.set(oltName, {
+    id: `olt-${oltName.toLowerCase().replace(/[^a-z0-9]/g,"-")}`,
+    name: oltName,
+    info,
+    city: PLATE_CITY[info.plate] || `İl-${info.plate}`,
+    ontCount: 0,
+    maxPort: maxPortFromOLTName(oltName),
+  });
+}
+const olt = oltMap.get(oltName);
+olt.ontCount++;
+
+ontList.push({
+  idx: i,                    // orijinal satır no
+  oltId: olt.id,
+  oltName,
+  city: olt.city,
+  ilce: olt.info.ilce,
+  seriNo,
+  model,
+  marka,
+  hizmet,
+  portNo,
+  portIsReal,
+  status: ONTStatus.ACTIVE,
+});
+```
+
+}
+
+const olts = Array.from(oltMap.values()).map(o => ({
+id: o.id, name: o.name, city: o.city, ilce: o.info.ilce,
+santral: o.info.santral, gponNo: o.info.gponNo,
+technology: o.info.technology, ontCount: o.ontCount,
+plate: o.info.plate, maxPort: o.maxPort,
+}));
+
+return { olts, onts: ontList, skipped, total: rows.length-1, portFromExcel };
+}
+
+// ══════════════════════════════════════════════════════════════
+// PRİMİTİVLER
+// ══════════════════════════════════════════════════════════════
+function StatusBadge({status}) {
+const c = STATUS_CFG[status]||STATUS_CFG[ONTStatus.UNKNOWN];
+return (
+<span style={{display:“inline-flex”,alignItems:“center”,gap:5,padding:“2px 8px”,borderRadius:3,fontSize:10,letterSpacing:1,fontWeight:700,background:c.bg,color:c.text,border:`1px solid ${c.border}55`}}>
+<span style={{width:6,height:6,borderRadius:“50%”,background:c.dot,flexShrink:0}}/>
+{c.label}
+</span>
+);
+}
+
+function StatCard({num,label,color,icon,sub}) {
+return (
+<div style={{background:T.bg2,border:`1px solid ${color}22`,borderRadius:6,padding:“12px 14px”,position:“relative”,overflow:“hidden”}}>
+<div style={{position:“absolute”,top:0,right:0,width:48,height:48,background:`radial-gradient(circle at 80% 20%,${color}18,transparent 70%)`,pointerEvents:“none”}}/>
+<div style={{display:“flex”,alignItems:“flex-start”,justifyContent:“space-between”,marginBottom:3}}>
+<div style={{fontSize:24,fontWeight:700,color,letterSpacing:-1,lineHeight:1}}>{num}</div>
+{icon&&<span style={{fontSize:14,color:`${color}55`}}>{icon}</span>}
+</div>
+<div style={{fontSize:9,color:T.text3,letterSpacing:2,textTransform:“uppercase”}}>{label}</div>
+{sub&&<div style={{fontSize:9,color:T.text2,marginTop:2}}>{sub}</div>}
+</div>
+);
+}
+
+function Card({title,children,extra,noPad=false}) {
+return (
+<div style={{background:T.bg2,border:`1px solid ${T.border}`,borderRadius:6,overflow:“hidden”}}>
+{title&&<div style={{display:“flex”,justifyContent:“space-between”,alignItems:“center”,padding:“10px 14px”,borderBottom:`1px solid ${T.border}`}}>
+<span style={{fontSize:9,color:T.text3,letterSpacing:2,textTransform:“uppercase”}}>{title}</span>
+{extra}
+</div>}
+<div style={noPad?{}:{padding:14}}>{children}</div>
+</div>
+);
+}
+
+function EmptyState({icon=“◌”,title=“Veri bulunamadı”,sub=””}) {
+return (
+<div style={{textAlign:“center”,padding:“40px 20px”,color:T.text3}}>
+<div style={{fontSize:32,marginBottom:10,opacity:0.2}}>{icon}</div>
+<div style={{fontSize:11,letterSpacing:2,textTransform:“uppercase”,color:T.text2,marginBottom:4}}>{title}</div>
+{sub&&<div style={{fontSize:10,color:T.text3}}>{sub}</div>}
+</div>
+);
+}
+
+function Btn({children,onClick,color,small=false,disabled=false,style:st={}}) {
+const c=color||T.accent;
+return (
+<button onClick={onClick} disabled={disabled}
+style={{background:`${c}18`,border:`1px solid ${c}66`,color:c,padding:small?“3px 8px”:“6px 12px”,borderRadius:3,cursor:disabled?“not-allowed”:“pointer”,fontFamily:T.font,fontSize:small?10:11,transition:“all 0.1s”,opacity:disabled?0.4:1,…st}}
+onMouseEnter={e=>{if(!disabled)e.currentTarget.style.background=`${c}30`}}
+onMouseLeave={e=>e.currentTarget.style.background=`${c}18`}>
+{children}
+</button>
+);
+}
+
+function SectionTitle({color,title,right}) {
+return (
+<div style={{display:“flex”,alignItems:“baseline”,justifyContent:“space-between”,marginBottom:14}}>
+<span style={{fontSize:9,color:color||T.accent,letterSpacing:3,textTransform:“uppercase”,fontWeight:700}}>◈ {title}</span>
+{right&&<span style={{fontSize:9,color:T.text3}}>{right}</span>}
+</div>
+);
+}
+
+// Virtual Table — 200k satır için
+const ROW_H = 36;
+function VirtualTable({rows,columns,rowKey,onRowClick,selectedKey,emptyMsg}) {
+const containerRef = useRef(null);
+const [scrollTop,setScrollTop] = useState(0);
+const [containerH,setContainerH] = useState(400);
+useEffect(()=>{
+const el=containerRef.current; if(!el) return;
+const ro=new ResizeObserver(e=>setContainerH(e[0].contentRect.height));
+ro.observe(el); return()=>ro.disconnect();
+},[]);
+const visStart = Math.max(0,Math.floor(scrollTop/ROW_H)-5);
+const visEnd   = Math.min(rows.length,visStart+Math.ceil(containerH/ROW_H)+10);
+const totalH   = rows.length*ROW_H;
+return (
+<div style={{display:“flex”,flexDirection:“column”,flex:1,overflow:“hidden”,background:T.bg2,border:`1px solid ${T.border}`,borderRadius:6}}>
+<div style={{display:“grid”,gridTemplateColumns:columns.map(c=>c.width||“1fr”).join(” “),background:T.bg1,borderBottom:`1px solid ${T.border}`,flexShrink:0}}>
+{columns.map(col=>(
+<div key={col.key} style={{padding:“7px 10px”,fontSize:9,letterSpacing:2,color:T.text3,textTransform:“uppercase”,whiteSpace:“nowrap”,overflow:“hidden”}}>{col.label}</div>
+))}
+</div>
+<div ref={containerRef} style={{flex:1,overflowY:“auto”,position:“relative”}} onScroll={e=>setScrollTop(e.target.scrollTop)}>
+{rows.length===0
+? <EmptyState icon=“◌” title={emptyMsg||“Veri yok”}/>
+: <div style={{height:totalH,position:“relative”}}>
+<div style={{position:“absolute”,top:visStart*ROW_H,left:0,right:0}}>
+{rows.slice(visStart,visEnd).map((row,idx)=>{
+const key=rowKey(row);
+const isSel=selectedKey===key;
+return (
+<div key={key||idx} onClick={()=>onRowClick&&onRowClick(row)}
+style={{display:“grid”,gridTemplateColumns:columns.map(c=>c.width||“1fr”).join(” “),height:ROW_H,alignItems:“center”,background:isSel?T.accentDim:“transparent”,borderBottom:`1px solid ${T.bg3}`,cursor:onRowClick?“pointer”:“default”,transition:“background 0.1s”}}
+onMouseEnter={e=>{if(!isSel)e.currentTarget.style.background=T.bg3}}
+onMouseLeave={e=>{if(!isSel)e.currentTarget.style.background=“transparent”}}>
+{columns.map(col=>(
+<div key={col.key} style={{padding:“0 10px”,overflow:“hidden”,textOverflow:“ellipsis”,whiteSpace:“nowrap”}}>
+{col.render?col.render(row):<span style={{fontSize:11,color:T.text1}}>{row[col.key]}</span>}
+</div>
+))}
+</div>
+);
+})}
+</div>
+</div>
+}
+</div>
+</div>
+);
+}
+
+// ══════════════════════════════════════════════════════════════
+// ONT DETAY MODALı
+// ══════════════════════════════════════════════════════════════
+function ONTDetailModal({ont, onClose, onToggleStatus}) {
+useEffect(()=>{
+const fn=e=>e.key===“Escape”&&onClose();
+window.addEventListener(“keydown”,fn);
+return()=>window.removeEventListener(“keydown”,fn);
+},[onClose]);
+
+const isActive = ont.status !== ONTStatus.OFFLINE;
+const sc = STATUS_CFG[ont.status]||STATUS_CFG[ONTStatus.UNKNOWN];
+
+return (
+<div style={{position:“fixed”,inset:0,background:”#000c”,zIndex:500,display:“flex”,alignItems:“center”,justifyContent:“center”,padding:16}} onClick={onClose}>
+<div style={{background:T.bg2,border:`1px solid ${T.border}`,borderRadius:8,width:“100%”,maxWidth:520,boxShadow:“0 24px 64px #0009”}} onClick={e=>e.stopPropagation()}>
+{/* Başlık */}
+<div style={{display:“flex”,alignItems:“center”,justifyContent:“space-between”,padding:“14px 18px”,borderBottom:`1px solid ${T.border}`}}>
+<div style={{display:“flex”,alignItems:“center”,gap:10}}>
+<div style={{width:8,height:8,borderRadius:“50%”,background:sc.dot,boxShadow:`0 0 8px ${sc.dot}`,flexShrink:0}}/>
+<span style={{fontSize:11,fontWeight:700,color:T.text0,letterSpacing:1}}>{ont.seriNo}</span>
+<StatusBadge status={ont.status}/>
+</div>
+<button onClick={onClose} style={{background:“none”,border:`1px solid ${T.border}`,color:T.text3,cursor:“pointer”,padding:“3px 10px”,borderRadius:3,fontFamily:T.font,fontSize:11}}
+onMouseEnter={e=>e.target.style.color=T.text0} onMouseLeave={e=>e.target.style.color=T.text3}>✕</button>
+</div>
+
+```
+    {/* İçerik */}
+    <div style={{padding:18}}>
+      {/* Detay grid */}
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"8px 20px",marginBottom:16}}>
+        {[
+          ["Seri No",    ont.seriNo],
+          ["Model",      ont.model],
+          ["Marka",      ont.marka],
+          ["Hizmet No",  ont.hizmet||"—"],
+          ["OLT",        ont.oltName.replace("SBA_","")],
+          ["Port No",    `Port ${ont.portNo}${ont.portIsReal?"":" (tahmin)"}`],
+          ["Şehir",      ont.city],
+          ["İlçe",       ont.ilce],
+          ["Durum",      STATUS_CFG[ont.status]?.label||ont.status],
+        ].map(([k,v])=>(
+          <div key={k}>
+            <div style={{fontSize:9,color:T.text3,letterSpacing:1.5,textTransform:"uppercase",marginBottom:2}}>{k}</div>
+            <div style={{fontSize:11,color:k==="Marka"?vColor(v):T.text1,fontWeight:k==="Seri No"||k==="Marka"?700:400,wordBreak:"break-all"}}>{v}</div>
+          </div>
+        ))}
+      </div>
+
+      {/* Port uyarısı */}
+      {!ont.portIsReal && (
+        <div style={{background:`${T.warn}11`,border:`1px solid ${T.warn}33`,borderRadius:4,padding:"6px 10px",fontSize:9,color:T.warn,marginBottom:14}}>
+          ⚠ Excel'deki port no kolonu formül içerdiğinden port numarası seri no'dan hesaplanmıştır.
+        </div>
+      )}
+
+      {/* Aç/Kapa butonu */}
+      <div style={{display:"flex",gap:10,alignItems:"center",paddingTop:12,borderTop:`1px solid ${T.border}`}}>
+        <Btn
+          color={isActive ? T.danger : T.accent}
+          onClick={()=>onToggleStatus(ont.seriNo)}
+          style={{flex:1,textAlign:"center"}}
+        >
+          {isActive ? "⏹  ONT'u Kapat (Offline)" : "▶  ONT'u Aç (Aktif)"}
+        </Btn>
+        <Btn color={T.text3} onClick={onClose} small>Kapat</Btn>
+      </div>
+    </div>
+  </div>
+</div>
+```
+
+);
+}
+
+// ══════════════════════════════════════════════════════════════
+// TOPOLOJİ — OLT > PORT > ONT ağaç menüsü
+// ══════════════════════════════════════════════════════════════
+function TopologyPanel({olts, onts, ontStatusMap, onToggleONT}) {
+const [search,       setSearch]       = useState(””);
+const [expandedOLTs, setExpandedOLTs] = useState({});
+const [expandedPorts,setExpandedPorts]= useState({});
+const [selONT,       setSelONT]       = useState(null);
+
+// OLT → portlar → ONT’lar indeksi
+const tree = useMemo(()=>{
+// OLT map
+const oltById = {};
+olts.forEach(o=>oltById[o.id]=o);
+// ONT’ları OLT+port ile grupla
+const portMap = {}; // `${oltId}::${portNo}` → [ont,…]
+onts.forEach(o=>{
+const key = `${o.oltId}::${o.portNo}`;
+if (!portMap[key]) portMap[key]=[];
+portMap[key].push(o);
+});
+// OLT listesini portlarla birleştir
+return olts.map(olt=>{
+const ports = {};
+onts.filter(o=>o.oltId===olt.id).forEach(o=>{
+if (!ports[o.portNo]) ports[o.portNo]=[];
+ports[o.portNo].push(o);
+});
+const sortedPorts = Object.keys(ports).map(Number).sort((a,b)=>a-b);
+return {…olt, ports, sortedPorts};
+});
+},[olts,onts]);
+
+// Arama filtreli OLT listesi
+const filteredTree = useMemo(()=>{
+if (!search.trim()) return tree;
+const t = search.toLowerCase();
+return tree.filter(olt =>
+olt.name.toLowerCase().includes(t) ||
+olt.city.toLowerCase().includes(t) ||
+olt.ilce.toLowerCase().includes(t)
+);
+},[tree,search]);
+
+const toggleOLT  = (id)=>setExpandedOLTs(p=>({…p,[id]:!p[id]}));
+const togglePort = (key)=>setExpandedPorts(p=>({…p,[key]:!p[key]}));
+
+const openONTDetail = (ont)=>setSelONT(ont);
+const closeModal    = ()=>setSelONT(null);
+
+const handleToggleStatus = useCallback((seriNo)=>{
+onToggleONT(seriNo);
+// Modal’daki ont’u güncelle
+setSelONT(prev=>{
+if (!prev || prev.seriNo!==seriNo) return prev;
+const newStatus = (ontStatusMap[seriNo]||ONTStatus.ACTIVE)===ONTStatus.OFFLINE
+? ONTStatus.ACTIVE : ONTStatus.OFFLINE;
+return {…prev,status:newStatus};
+});
+},[onToggleONT,ontStatusMap]);
+
+if (olts.length===0) return (
+<div>
+<SectionTitle title="TOPOLOJİ"/>
+<EmptyState icon="◈" title="Veri yüklenmedi" sub="Excel Import ile VSEBA verisini yükleyin"/>
+</div>
+);
+
+return (
+<div style={{display:“flex”,flexDirection:“column”,height:“calc(100vh - 120px)”,gap:10}}>
+<SectionTitle title=“TOPOLOJİ” right={`${olts.length} OLT · ${onts.length.toLocaleString("tr-TR")} ONT`}/>
+
+```
+  {/* Arama */}
+  <input style={{...INP,width:"100%",flexShrink:0}} placeholder="OLT ara: ad / şehir / ilçe..." value={search} onChange={e=>setSearch(e.target.value)}/>
+
+  {/* Ağaç */}
+  <div style={{flex:1,overflowY:"auto",background:T.bg1,border:`1px solid ${T.border}`,borderRadius:6}}>
+    {filteredTree.length===0 && <EmptyState icon="◈" title="Sonuç yok"/>}
+    {filteredTree.map(olt=>{
+      const oltOpen = expandedOLTs[olt.id];
+      const activeOnts  = olt.sortedPorts.flatMap(p=>olt.ports[p]).filter(o=>(ontStatusMap[o.seriNo]||ONTStatus.ACTIVE)!==ONTStatus.OFFLINE).length;
+      const offlineOnts = olt.ontCount - activeOnts;
+      return (
+        <div key={olt.id}>
+          {/* OLT satırı */}
+          <div
+            onClick={()=>toggleOLT(olt.id)}
+            style={{display:"flex",alignItems:"center",gap:8,padding:"8px 12px",cursor:"pointer",background:oltOpen?T.bg3:"transparent",borderBottom:`1px solid ${T.border}`,userSelect:"none",transition:"background 0.1s"}}
+            onMouseEnter={e=>{if(!oltOpen)e.currentTarget.style.background=T.bg3}}
+            onMouseLeave={e=>{if(!oltOpen)e.currentTarget.style.background="transparent"}}>
+            <span style={{fontSize:11,color:T.info,width:14,textAlign:"center",flexShrink:0}}>{oltOpen?"▾":"▸"}</span>
+            <div style={{width:8,height:8,borderRadius:2,background:T.info,flexShrink:0}}/>
+            <div style={{flex:1,minWidth:0}}>
+              <div style={{fontSize:11,fontWeight:700,color:T.text0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{olt.name.replace("SBA_","")}</div>
+              <div style={{fontSize:9,color:T.text3}}>{olt.city} · {olt.ilce} · {olt.sortedPorts.length} port</div>
+            </div>
+            <div style={{textAlign:"right",flexShrink:0}}>
+              <div style={{fontSize:10,color:T.accent,fontWeight:700}}>{olt.ontCount.toLocaleString("tr-TR")}</div>
+              {offlineOnts>0 && <div style={{fontSize:9,color:T.danger}}>{offlineOnts} off</div>}
+            </div>
+          </div>
+
+          {/* Portlar */}
+          {oltOpen && olt.sortedPorts.map(portNo=>{
+            const portKey = `${olt.id}::${portNo}`;
+            const portOpen = expandedPorts[portKey];
+            const portOnts = olt.ports[portNo];
+            const portActive = portOnts.filter(o=>(ontStatusMap[o.seriNo]||ONTStatus.ACTIVE)!==ONTStatus.OFFLINE).length;
+            const portOff    = portOnts.length - portActive;
+            return (
+              <div key={portKey}>
+                {/* Port satırı */}
+                <div
+                  onClick={()=>togglePort(portKey)}
+                  style={{display:"flex",alignItems:"center",gap:8,padding:"6px 12px 6px 32px",cursor:"pointer",background:portOpen?T.bg4:"transparent",borderBottom:`1px solid ${T.border}55`,userSelect:"none",transition:"background 0.1s"}}
+                  onMouseEnter={e=>{if(!portOpen)e.currentTarget.style.background=T.bg4}}
+                  onMouseLeave={e=>{if(!portOpen)e.currentTarget.style.background="transparent"}}>
+                  <span style={{fontSize:10,color:T.text3,width:12,flexShrink:0}}>{portOpen?"▾":"▸"}</span>
+                  <div style={{width:7,height:7,borderRadius:1,background:portOff>0?T.warn:T.accent,flexShrink:0}}/>
+                  <div style={{flex:1}}>
+                    <span style={{fontSize:10,fontWeight:700,color:T.text1}}>Port {portNo}</span>
+                    <span style={{fontSize:9,color:T.text3,marginLeft:8}}>{portOnts.length} ONT</span>
+                  </div>
+                  {portOff>0 && <span style={{fontSize:9,color:T.danger}}>{portOff} off</span>}
+                  <span style={{fontSize:9,color:T.accent}}>{portActive} aktif</span>
+                </div>
+
+                {/* ONT'lar */}
+                {portOpen && portOnts.map((ont,idx)=>{
+                  const effStatus = ontStatusMap[ont.seriNo] || ont.status;
+                  const sc = STATUS_CFG[effStatus]||STATUS_CFG[ONTStatus.UNKNOWN];
+                  const isOff = effStatus===ONTStatus.OFFLINE;
+                  return (
+                    <div
+                      key={ont.seriNo+ont.idx}
+                      onClick={()=>openONTDetail({...ont,status:effStatus})}
+                      style={{display:"flex",alignItems:"center",gap:8,padding:"5px 12px 5px 52px",cursor:"pointer",borderBottom:`1px solid ${T.border}22`,opacity:isOff?0.45:1,transition:"all 0.1s"}}
+                      onMouseEnter={e=>e.currentTarget.style.background=T.bg3}
+                      onMouseLeave={e=>e.currentTarget.style.background="transparent"}>
+                      <div style={{width:6,height:6,borderRadius:"50%",background:sc.dot,boxShadow:`0 0 4px ${sc.dot}`,flexShrink:0}}/>
+                      <span style={{fontSize:10,color:T.info,fontFamily:T.font,flex:"0 0 130px",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{ont.seriNo}</span>
+                      <span style={{fontSize:9,color:vColor(ont.marka),flex:"0 0 70px"}}>{ont.marka}</span>
+                      <span style={{fontSize:9,color:T.text3,flex:1,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{ont.model}</span>
+                      <span style={{fontSize:9,color:isOff?T.danger:T.accent,flexShrink:0}}>{sc.label}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })}
+        </div>
+      );
+    })}
+  </div>
+
+  {/* ONT Detay Modal */}
+  {selONT && (
+    <ONTDetailModal
+      ont={selONT}
+      onClose={closeModal}
+      onToggleStatus={handleToggleStatus}
+    />
+  )}
+</div>
+```
+
+);
+}
+
+// ══════════════════════════════════════════════════════════════
+// HEADER
+// ══════════════════════════════════════════════════════════════
+function Header({stats,onMenuToggle,sidebarOpen}) {
+const [now,setNow]=useState(new Date());
+useEffect(()=>{const t=setInterval(()=>setNow(new Date()),30000);return()=>clearInterval(t);},[]);
+return (
+<header style={{background:T.bg1,borderBottom:`1px solid ${T.border}`,padding:“0 14px 0 10px”,height:50,display:“flex”,alignItems:“center”,justifyContent:“space-between”,position:“sticky”,top:0,zIndex:200,flexShrink:0}}>
+<div style={{display:“flex”,alignItems:“center”,gap:10}}>
+<button onClick={onMenuToggle} style={{background:“none”,border:`1px solid ${T.border}`,color:T.text2,cursor:“pointer”,padding:“4px 8px”,borderRadius:3,fontFamily:T.font,fontSize:13}}
+onMouseEnter={e=>e.target.style.color=T.text0} onMouseLeave={e=>e.target.style.color=T.text2}>
+{sidebarOpen?“✕”:“☰”}
+</button>
+<div style={{display:“flex”,alignItems:“center”,gap:8}}>
+<div style={{width:24,height:24,background:`linear-gradient(135deg,${T.accent},${T.info})`,borderRadius:4,display:“flex”,alignItems:“center”,justifyContent:“center”,fontSize:10,fontWeight:700,color:”#000”}}>TT</div>
+<div>
+<div style={{fontSize:11,fontWeight:700,letterSpacing:3,color:T.text0,textTransform:“uppercase”,lineHeight:1.2}}>GPON Digital Twin</div>
+<div style={{fontSize:9,color:T.text3,letterSpacing:1.5}}>VSEBA Network Analytics</div>
+</div>
+</div>
+</div>
+<div style={{display:“flex”,alignItems:“center”,gap:10,fontSize:10}}>
+{stats.totalONTs>0&&(
+<span style={{background:T.accentDim,border:`1px solid ${T.accent}66`,color:T.accent,padding:“3px 9px”,borderRadius:3,letterSpacing:1}}>
+{stats.totalONTs.toLocaleString(“tr-TR”)} ONT · {stats.totalOLTs} OLT
+</span>
+)}
+{stats.offlineCount>0&&(
+<span style={{background:T.dangerDim,border:`1px solid ${T.danger}66`,color:T.danger,padding:“3px 9px”,borderRadius:3,letterSpacing:1}}>
+{stats.offlineCount} Offline
+</span>
+)}
+<span style={{color:T.text3,fontSize:9,textAlign:“right”,lineHeight:1.4}}>
+<div>{now.toLocaleDateString(“tr-TR”)}</div>
+<div>{now.toLocaleTimeString(“tr-TR”,{hour:“2-digit”,minute:“2-digit”})}</div>
+</span>
+</div>
+</header>
+);
+}
+
+// ══════════════════════════════════════════════════════════════
+// SIDEBAR
+// ══════════════════════════════════════════════════════════════
+const NAV = [
+{id:“import”,   label:“Excel Import”,  icon:“⬆”, desc:“VSEBA Veri Yükle”},
+{id:“dashboard”,label:“Dashboard”,     icon:“▣”, desc:“Genel Durum”},
+{id:“topology”, label:“Topoloji”,      icon:“◈”, desc:“OLT › Port › ONT”},
+{id:“olts”,     label:“OLT Listesi”,   icon:“▣”, desc:“Tüm OLT’lar”},
+{id:“onts”,     label:“ONT Listesi”,   icon:“◉”, desc:“Tüm Terminaller”},
+{id:“city”,     label:“Şehir Analizi”, icon:“◎”, desc:“İl Bazlı İstatistik”},
+{id:“vendor”,   label:“Marka Analizi”, icon:“⬡”, desc:“Vendor Dağılımı”},
+];
+
+function Sidebar({page,setPage,stats,open}) {
+return (
+<nav style={{width:open?200:0,overflow:“hidden”,background:T.bg1,borderRight:`1px solid ${T.border}`,display:“flex”,flexDirection:“column”,flexShrink:0,transition:“width 0.2s ease”}}>
+<div style={{minWidth:200,flex:1,display:“flex”,flexDirection:“column”}}>
+<div style={{padding:“10px 14px 6px”,fontSize:9,color:T.text3,letterSpacing:2,textTransform:“uppercase”}}>Navigasyon</div>
+{NAV.map(n=>{
+const active=page===n.id;
+return (
+<div key={n.id}
+style={{display:“flex”,alignItems:“center”,gap:9,padding:“8px 14px”,cursor:“pointer”,color:active?T.accent:T.text2,background:active?T.accentDim:“transparent”,borderLeft:`2px solid ${active?T.accent:"transparent"}`,transition:“all 0.12s”}}
+onClick={()=>setPage(n.id)}
+onMouseEnter={e=>{if(!active){e.currentTarget.style.color=T.text0;e.currentTarget.style.background=T.bg3;}}}
+onMouseLeave={e=>{if(!active){e.currentTarget.style.color=T.text2;e.currentTarget.style.background=“transparent”;}}}>
+<span style={{fontSize:12,width:15,textAlign:“center”}}>{n.icon}</span>
+<div>
+<div style={{fontSize:11,fontWeight:700}}>{n.label}</div>
+<div style={{fontSize:9,color:active?`${T.accent}88`:T.text3}}>{n.desc}</div>
+</div>
+</div>
+);
+})}
+<div style={{flex:1}}/>
+<div style={{padding:“10px 14px”,borderTop:`1px solid ${T.border}`,fontSize:9,color:T.text3}}>
+<div>{stats.totalOLTs} OLT · {stats.totalONTs.toLocaleString(“tr-TR”)} ONT</div>
+<div style={{marginTop:2}}>{stats.totalCities} Şehir · {stats.totalVendors} Vendor</div>
+{stats.offlineCount>0&&<div style={{marginTop:2,color:T.danger}}>{stats.offlineCount} Offline ONT</div>}
+<div style={{marginTop:6,display:“flex”,alignItems:“center”,gap:5}}>
+<span style={{width:6,height:6,borderRadius:“50%”,background:stats.totalONTs>0?T.accent:T.text3,display:“inline-block”}}/>
+<span style={{color:stats.totalONTs>0?T.accent:T.text3}}>{stats.totalONTs>0?“Veri Yüklendi”:“Veri Bekleniyor”}</span>
+</div>
+</div>
+</div>
+</nav>
+);
+}
+
+// ══════════════════════════════════════════════════════════════
+// IMPORT PANELİ
+// ══════════════════════════════════════════════════════════════
+function ImportPanel({onImport,currentStats}) {
+const [sheetjsReady,setSheetjsReady]=useState(false);
+const [loading,setLoading]=useState(false);
+const [progress,setProgress]=useState(””);
+const [error,setError]=useState(null);
+const [preview,setPreview]=useState(null);
+const fileRef=useRef();
+
+useEffect(()=>{
+if(window.XLSX){setSheetjsReady(true);return;}
+const s=document.createElement(“script”);
+s.src=“https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js”;
+s.onload=()=>setSheetjsReady(true);
+s.onerror=()=>setError(“SheetJS yüklenemedi.”);
+document.head.appendChild(s);
+},[]);
+
+const handleFile=async(e)=>{
+const file=e.target.files[0]; if(!file) return;
+setLoading(true);setError(null);setPreview(null);setProgress(“Dosya okunuyor…”);
+const reader=new FileReader();
+reader.onload=async(ev)=>{
+try {
+setProgress(“Excel parse ediliyor…”);
+const XLSX=window.XLSX;
+const wb=XLSX.read(ev.target.result,{type:“array”,cellFormula:false,cellHTML:false});
+const ws=wb.Sheets[wb.SheetNames[0]];
+setProgress(“Satırlar okunuyor…”);
+const rows=XLSX.utils.sheet_to_json(ws,{header:1,defval:””,raw:false});
+setProgress(`${rows.length.toLocaleString("tr-TR")} satır bulundu, işleniyor...`);
+await new Promise(r=>setTimeout(r,50));
+const result=parseVSEBAExcel(rows);
+setPreview(result);
+} catch(err) {
+setError(`Hata: ${err.message}`);
+} finally {
+setLoading(false);setProgress(””);e.target.value=””;
+}
+};
+reader.onerror=()=>{setError(“Dosya okunamadı.”);setLoading(false);};
+reader.readAsArrayBuffer(file);
+};
+
+const handleConfirm=()=>{if(preview){onImport(preview);setPreview(null);}};
+
+return (
+<div>
+<SectionTitle color={T.info} title="VSEBA EXCEL IMPORT"/>
+
+```
+  <Card title="Desteklenen Format">
+    <div style={{fontSize:11,color:T.text2,marginBottom:10}}>Bu panel VSEBA ONT Marka-Model Raporu formatını okur:</div>
+    <div style={{background:T.bg3,borderRadius:5,padding:10,fontFamily:T.font,fontSize:10,overflowX:"auto",marginBottom:10}}>
+      <table style={{borderCollapse:"collapse"}}>
+        <thead><tr>
+          {["Olt Adi","OLT Port No","ONT Seri No","(boş)","Ont Model","Ont Marka","Hizmet No"].map(h=>(
+            <th key={h} style={{padding:"3px 10px",background:T.bg1,color:T.accent,fontSize:9,letterSpacing:1,border:`1px solid ${T.border}`,whiteSpace:"nowrap"}}>{h}</th>
+          ))}
+        </tr></thead>
+        <tbody><tr>
+          {["SBA_34KARTAL_EDC64_GPON3","=RANDBETWEEN(1,64)","TPLG4B6A89B9","","XZ000-G3","TP-LINK","1780000335"].map((c,j)=>(
+            <td key={j} style={{padding:"3px 10px",color:T.text2,fontSize:9,border:`1px solid ${T.border}55`}}>{c}</td>
+          ))}
+        </tr></tbody>
+      </table>
+    </div>
+    <div style={{fontSize:10,color:`${T.warn}cc`}}>
+      ⚠ Excel'deki "OLT Port No" kolonu <code>=RANDBETWEEN(1,64)</code> formülü içerdiğinden port numaraları seri no'dan deterministik olarak hesaplanır.
+    </div>
+  </Card>
+
+  <div style={{height:12}}/>
+
+  {!preview && (
+    <Card title={`Excel Yükle${sheetjsReady?" ✓":""}`}>
+      <div style={{textAlign:"center",padding:"24px 20px"}}>
+        <div style={{fontSize:44,marginBottom:12,opacity:0.12}}>⬆</div>
+        <div style={{fontSize:13,color:T.text1,marginBottom:4,fontWeight:700}}>VSEBA Marka-Model Raporu</div>
+        <div style={{fontSize:10,color:T.text3,marginBottom:18}}>.xlsx · .xls · .csv · Maks 200.000 ONT</div>
+        <input type="file" ref={fileRef} accept=".xlsx,.xls,.csv" style={{display:"none"}} onChange={handleFile}/>
+        {!sheetjsReady ? <div style={{color:T.warn,fontSize:11}}>⏳ SheetJS yükleniyor...</div>
+          : <Btn onClick={()=>fileRef.current.click()} disabled={loading} color={T.accent}>
+              {loading?`⏳ ${progress||"İşleniyor..."}` : "📂 Excel Dosyası Seç"}
+            </Btn>
+        }
+        {progress&&<div style={{marginTop:12,fontSize:10,color:T.info}}>{progress}</div>}
+        {error&&<div style={{marginTop:12,background:T.dangerDim,border:`1px solid ${T.danger}44`,borderRadius:4,padding:"8px 12px",fontSize:10,color:T.danger,textAlign:"left"}}>{error}</div>}
+      </div>
+    </Card>
+  )}
+
+  {preview && (
+    <Card title="Parse Sonucu — Önizleme">
+      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(120px,1fr))",gap:10,marginBottom:14}}>
+        <StatCard num={preview.olts.length}                             label="OLT"        color={T.info}/>
+        <StatCard num={preview.onts.length.toLocaleString("tr-TR")}    label="Geçerli ONT" color={T.accent}/>
+        <StatCard num={preview.skipped}                                 label="Atlanan"     color={T.warn}/>
+        <StatCard num={new Set(preview.onts.map(o=>o.city)).size}      label="Şehir"       color={T.purple}/>
+      </div>
+      {preview.portFromExcel===0 && (
+        <div style={{background:`${T.warn}11`,border:`1px solid ${T.warn}33`,borderRadius:4,padding:"8px 12px",fontSize:10,color:T.warn,marginBottom:12}}>
+          ⚠ Port No kolonu tüm satırlarda formül içeriyor. Portlar seri no hash'inden hesaplandı.
+        </div>
+      )}
+      <div style={{fontSize:9,color:T.text3,letterSpacing:2,textTransform:"uppercase",marginBottom:6}}>İlk 8 OLT</div>
+      <div style={{background:T.bg3,borderRadius:5,overflow:"hidden",marginBottom:14}}>
+        <table style={{width:"100%",borderCollapse:"collapse",fontSize:10}}>
+          <thead><tr style={{background:T.bg1}}>
+            {["OLT Adı","Şehir","Port Sayısı","ONT"].map(h=>(
+              <th key={h} style={{padding:"5px 10px",textAlign:"left",fontSize:9,color:T.text3,letterSpacing:1,borderBottom:`1px solid ${T.border}`}}>{h}</th>
+            ))}
+          </tr></thead>
+          <tbody>
+            {preview.olts.slice(0,8).map(olt=>{
+              const portSet = new Set(preview.onts.filter(o=>o.oltId===olt.id).map(o=>o.portNo));
+              return (
+                <tr key={olt.id} style={{borderBottom:`1px solid ${T.bg3}`}}>
+                  <td style={{padding:"4px 10px",color:T.info,fontSize:10}}>{olt.name.replace("SBA_","")}</td>
+                  <td style={{padding:"4px 10px",color:T.text2}}>{olt.city}</td>
+                  <td style={{padding:"4px 10px",color:T.text3}}>{portSet.size}</td>
+                  <td style={{padding:"4px 10px",color:T.accent,fontWeight:700}}>{olt.ontCount.toLocaleString("tr-TR")}</td>
+                </tr>
+              );
+            })}
+            {preview.olts.length>8&&<tr><td colSpan={4} style={{padding:"4px 10px",fontSize:9,color:T.text3}}>...ve {preview.olts.length-8} OLT daha</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      <div style={{display:"flex",gap:10}}>
+        <Btn color={T.accent} onClick={handleConfirm}>✓ {preview.onts.length.toLocaleString("tr-TR")} ONT · {preview.olts.length} OLT Yükle</Btn>
+        <Btn color={T.danger} onClick={()=>setPreview(null)}>✕ İptal</Btn>
+      </div>
+    </Card>
+  )}
+
+  {currentStats.totalONTs>0 && (
+    <div style={{marginTop:12}}>
+      <Card title="Mevcut Yüklü Veri">
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:8}}>
+          <StatCard num={currentStats.totalOLTs}                         label="OLT"   color={T.info}/>
+          <StatCard num={currentStats.totalONTs.toLocaleString("tr-TR")} label="ONT"   color={T.accent}/>
+          <StatCard num={currentStats.totalCities}                        label="Şehir" color={T.purple}/>
+        </div>
+      </Card>
+    </div>
+  )}
+</div>
+```
+
+);
+}
+
+// ══════════════════════════════════════════════════════════════
+// DASHBOARD
+// ══════════════════════════════════════════════════════════════
+function Dashboard({olts,onts,ontStatusMap}) {
+const stats = useMemo(()=>{
+if(onts.length===0) return null;
+const vendorMap={}, modelMap={}, cityMap={};
+onts.forEach(o=>{
+vendorMap[o.marka]=(vendorMap[o.marka]||0)+1;
+modelMap[o.model]=(modelMap[o.model]||0)+1;
+cityMap[o.city]=(cityMap[o.city]||0)+1;
+});
+const offlineCount = Object.values(ontStatusMap).filter(s=>s===ONTStatus.OFFLINE).length;
+return {
+vendorMap, modelMap, cityMap,
+topVendors:Object.entries(vendorMap).sort((a,b)=>b[1]-a[1]),
+topCities:Object.entries(cityMap).sort((a,b)=>b[1]-a[1]).slice(0,8),
+topOLTs:[…olts].sort((a,b)=>b.ontCount-a.ontCount).slice(0,8),
+offlineCount,
+};
+},[olts,onts,ontStatusMap]);
+
+if(!onts.length) return (
+<div>
+<SectionTitle title="DASHBOARD"/>
+<EmptyState icon="▣" title="Veri yüklenmedi" sub="Sol menüden 'Excel Import' ile VSEBA verisini yükleyin"/>
+</div>
+);
+
+return (
+<div>
+<SectionTitle title=“DASHBOARD” right={`${onts.length.toLocaleString("tr-TR")} ONT · ${olts.length} OLT`}/>
+<div style={{display:“grid”,gridTemplateColumns:“repeat(auto-fit,minmax(130px,1fr))”,gap:10,marginBottom:16}}>
+<StatCard num={olts.length}                         label="Toplam OLT"    color={T.info}  icon="▣"/>
+<StatCard num={onts.length.toLocaleString(“tr-TR”)} label=“Toplam ONT”    color={T.accent}icon=“◉”/>
+<StatCard num={new Set(onts.map(o=>o.city)).size}  label=“Şehir”         color={T.purple} icon=“◎”/>
+<StatCard num={Object.keys(stats.vendorMap).length} label="Vendor"        color={T.warn}  icon="⬡"/>
+<StatCard num={stats.offlineCount||0}               label=“Offline ONT”   color={T.danger}icon=“⏹”/>
+</div>
+<div style={{display:“grid”,gridTemplateColumns:“1fr 1fr”,gap:12,marginBottom:12}}>
+<Card title="Vendor Dağılımı">
+{stats.topVendors.map(([v,cnt])=>{
+const pct=Math.round(cnt/onts.length*100);
+const c=vColor(v);
+return (
+<div key={v} style={{marginBottom:10}}>
+<div style={{display:“flex”,justifyContent:“space-between”,fontSize:10,marginBottom:3}}>
+<span style={{color:c,fontWeight:700}}>{v}</span>
+<span style={{color:T.accent}}>{cnt.toLocaleString(“tr-TR”)} <span style={{color:T.text3}}>(%{pct})</span></span>
+</div>
+<div style={{height:5,borderRadius:3,background:T.bg3}}>
+<div style={{height:“100%”,width:`${pct}%`,background:c,borderRadius:3}}/>
+</div>
+</div>
+);
+})}
+</Card>
+<Card title="En Kalabalık OLT'lar (Top 8)">
+{stats.topOLTs.map((olt,i)=>{
+const pct=Math.round(olt.ontCount/stats.topOLTs[0].ontCount*100);
+return (
+<div key={olt.id} style={{marginBottom:8}}>
+<div style={{display:“flex”,justifyContent:“space-between”,fontSize:10,marginBottom:2}}>
+<span style={{color:T.text2,fontSize:9,overflow:“hidden”,textOverflow:“ellipsis”,whiteSpace:“nowrap”,maxWidth:“65%”}}>
+<span style={{color:i<3?T.danger:T.text3,marginRight:6}}>#{i+1}</span>
+{olt.name.replace(“SBA_”,””)}
+</span>
+<span style={{color:T.accent,fontWeight:700}}>{olt.ontCount.toLocaleString(“tr-TR”)}</span>
+</div>
+<div style={{height:3,borderRadius:2,background:T.bg3}}>
+<div style={{height:“100%”,width:`${pct}%`,background:i<3?T.danger:T.info,borderRadius:2}}/>
+</div>
+</div>
+);
+})}
+</Card>
+</div>
+<Card title="Şehir Bazlı ONT Dağılımı (Top 8)">
+<div style={{display:“grid”,gridTemplateColumns:“repeat(auto-fit,minmax(190px,1fr))”,gap:8}}>
+{stats.topCities.map(([city,cnt])=>{
+const pct=Math.round(cnt/onts.length*100);
+return (
+<div key={city} style={{background:T.bg3,borderRadius:5,padding:“10px 12px”}}>
+<div style={{display:“flex”,justifyContent:“space-between”,marginBottom:4}}>
+<span style={{fontSize:11,fontWeight:700,color:T.text1}}>{city}</span>
+<span style={{fontSize:11,color:T.accent,fontWeight:700}}>{cnt.toLocaleString(“tr-TR”)}</span>
+</div>
+<div style={{height:4,borderRadius:2,background:T.bg2}}>
+<div style={{height:“100%”,width:`${pct}%`,background:T.info,borderRadius:2}}/>
+</div>
+<div style={{fontSize:9,color:T.text3,marginTop:3}}>%{pct} · {olts.filter(o=>o.city===city).length} OLT</div>
+</div>
+);
+})}
+</div>
+</Card>
+</div>
+);
+}
+
+// ══════════════════════════════════════════════════════════════
+// OLT LİSTESİ
+// ══════════════════════════════════════════════════════════════
+function OLTList({olts,onts}) {
+const [search,setSearch]=useState(””);
+const [cityF,setCityF]=useState(“ALL”);
+const [selOLT,setSelOLT]=useState(null);
+const [selONT,setSelONT]=useState(null);
+const [ontStatusMap,setOntStatusMap]=useState({});
+
+const cities=useMemo(()=>[“ALL”,…Array.from(new Set(olts.map(o=>o.city))).sort()],[olts]);
+const filtered=useMemo(()=>{
+const t=search.toLowerCase();
+return olts.filter(o=>{
+const mT=!t||o.name.toLowerCase().includes(t)||o.city.toLowerCase().includes(t)||o.ilce.toLowerCase().includes(t);
+return mT&&(cityF===“ALL”||o.city===cityF);
+});
+},[olts,search,cityF]);
+
+const selONTs=useMemo(()=>selOLT?onts.filter(o=>o.oltId===selOLT.id):[],[selOLT,onts]);
+
+const oltCols=[
+{key:“name”,label:“OLT Adı”,width:“2fr”,render:r=>(
+<div><div style={{fontSize:10,fontWeight:700,color:T.info,overflow:“hidden”,textOverflow:“ellipsis”,whiteSpace:“nowrap”}}>{r.name.replace(“SBA_”,””)}</div>
+<div style={{fontSize:9,color:T.text3}}>{r.santral} · GPON-{r.gponNo}</div></div>
+)},
+{key:“city”,label:“Şehir”,width:“90px”,render:r=><div><div style={{fontSize:10,color:T.text1}}>{r.city}</div><div style={{fontSize:9,color:T.text3}}>{r.ilce}</div></div>},
+{key:“ontCount”,label:“ONT”,width:“70px”,render:r=><span style={{fontSize:12,fontWeight:700,color:T.accent}}>{r.ontCount.toLocaleString(“tr-TR”)}</span>},
+];
+const ontCols=[
+{key:“seriNo”,label:“Seri No”,width:“130px”,render:r=><span style={{fontSize:10,color:T.info,fontFamily:T.font}}>{r.seriNo}</span>},
+{key:“model”, label:“Model”,  width:“1fr”},
+{key:“marka”, label:“Marka”,  width:“80px”,render:r=><span style={{fontSize:10,color:vColor(r.marka),fontWeight:700}}>{r.marka}</span>},
+{key:“portNo”,label:“Port”,   width:“60px”,render:r=><span style={{fontSize:10,color:T.text3}}>Port {r.portNo}</span>},
+{key:“hizmet”,label:“Hizmet”, width:“100px”,render:r=><span style={{fontSize:10,color:T.text2}}>{r.hizmet}</span>},
+];
+
+if(!olts.length) return <EmptyState icon="▣" title="OLT verisi yok" sub="Excel Import ile veri yükleyin"/>;
+
+return (
+<div style={{display:“flex”,flexDirection:“column”,height:“calc(100vh - 120px)”,gap:10}}>
+<SectionTitle title=“OLT LİSTESİ” right={`${filtered.length}/${olts.length}`}/>
+<div style={{display:“flex”,gap:8,flexShrink:0}}>
+<input style={{…INP,flex:1}} placeholder=“OLT ara…” value={search} onChange={e=>setSearch(e.target.value)}/>
+<select style={{…INP,width:130}} value={cityF} onChange={e=>setCityF(e.target.value)}>
+{cities.map(c=><option key={c} value={c}>{c===“ALL”?“Tüm Şehirler”:c}</option>)}
+</select>
+</div>
+<div style={{display:“flex”,gap:12,flex:1,overflow:“hidden”,minHeight:0}}>
+<div style={{flex:“0 0 42%”,display:“flex”,flexDirection:“column”,minHeight:0}}>
+<VirtualTable rows={filtered} columns={oltCols} rowKey={r=>r.id} selectedKey={selOLT?.id} onRowClick={r=>setSelOLT(r.id===selOLT?.id?null:r)} emptyMsg=“OLT bulunamadı”/>
+</div>
+<div style={{flex:1,display:“flex”,flexDirection:“column”,minHeight:0,gap:8}}>
+{!selOLT
+? <div style={{flex:1,display:“flex”,alignItems:“center”,justifyContent:“center”,background:T.bg2,border:`1px solid ${T.border}`,borderRadius:6}}><EmptyState icon="◉" title="OLT seçin"/></div>
+: <>
+<div style={{background:T.bg2,border:`1px solid ${T.info}33`,borderRadius:6,padding:“10px 14px”,flexShrink:0}}>
+<div style={{fontSize:11,fontWeight:700,color:T.accent}}>{selOLT.name}</div>
+<div style={{fontSize:10,color:T.text3,marginTop:2}}>{selOLT.city} · {selOLT.ilce} · <span style={{color:T.accent}}>{selONTs.length.toLocaleString(“tr-TR”)} ONT</span></div>
+</div>
+<VirtualTable rows={selONTs} columns={ontCols} rowKey={r=>r.seriNo+r.idx} onRowClick={r=>setSelONT({…r,status:ontStatusMap[r.seriNo]||r.status})} emptyMsg=“Bu OLT’a ait ONT yok”/>
+</>
+}
+</div>
+</div>
+{selONT&&<ONTDetailModal ont={selONT} onClose={()=>setSelONT(null)} onToggleStatus={sn=>{
+setOntStatusMap(p=>({…p,[sn]:p[sn]===ONTStatus.OFFLINE?ONTStatus.ACTIVE:ONTStatus.OFFLINE}));
+setSelONT(prev=>prev?{…prev,status:ontStatusMap[prev.seriNo]===ONTStatus.OFFLINE?ONTStatus.ACTIVE:ONTStatus.OFFLINE}:null);
+}}/>}
+</div>
+);
+}
+
+// ══════════════════════════════════════════════════════════════
+// ONT LİSTESİ — Virtual table
+// ══════════════════════════════════════════════════════════════
+function ONTList({onts,ontStatusMap,onToggleONT}) {
+const [search,setSearch]=useState(””);
+const [cityF,setCityF]=useState(“ALL”);
+const [vendorF,setVendorF]=useState(“ALL”);
+const [modelF,setModelF]=useState(“ALL”);
+const [selONT,setSelONT]=useState(null);
+
+const cities =useMemo(()=>[“ALL”,…Array.from(new Set(onts.map(o=>o.city))).sort()],[onts]);
+const vendors=useMemo(()=>[“ALL”,…Array.from(new Set(onts.map(o=>o.marka))).sort()],[onts]);
+const models =useMemo(()=>[“ALL”,…Array.from(new Set(onts.map(o=>o.model))).sort()],[onts]);
+
+const filtered=useMemo(()=>{
+const t=search.toLowerCase();
+return onts.filter(o=>{
+const mT=!t||o.seriNo.toLowerCase().includes(t)||o.hizmet.includes(t)||o.model.toLowerCase().includes(t);
+return mT&&(cityF===“ALL”||o.city===cityF)&&(vendorF===“ALL”||o.marka===vendorF)&&(modelF===“ALL”||o.model===modelF);
+});
+},[onts,search,cityF,vendorF,modelF]);
+
+const columns=[
+{key:“seriNo”,label:“Seri No”,   width:“130px”,render:r=><span style={{fontSize:10,color:T.info,fontFamily:T.font}}>{r.seriNo}</span>},
+{key:“status”,label:“Durum”,     width:“90px”, render:r=><StatusBadge status={ontStatusMap[r.seriNo]||r.status}/>},
+{key:“model”, label:“Model”,     width:“110px”,render:r=><span style={{fontSize:10,color:T.text1}}>{r.model}</span>},
+{key:“marka”, label:“Marka”,     width:“80px”, render:r=><span style={{fontSize:10,color:vColor(r.marka),fontWeight:700}}>{r.marka}</span>},
+{key:“oltName”,label:“OLT”,      width:“2fr”,  render:r=><span style={{fontSize:10,color:T.text2,overflow:“hidden”,textOverflow:“ellipsis”,display:“block”}}>{r.oltName.replace(“SBA_”,””)}</span>},
+{key:“city”,  label:“Şehir”,     width:“80px”, render:r=><span style={{fontSize:10,color:T.text2}}>{r.city}</span>},
+{key:“portNo”,label:“Port”,      width:“55px”, render:r=><span style={{fontSize:10,color:T.text3}}>Port {r.portNo}</span>},
+{key:“hizmet”,label:“Hizmet No”, width:“100px”,render:r=><span style={{fontSize:10,color:T.text3}}>{r.hizmet}</span>},
+];
+
+if(!onts.length) return <EmptyState icon="◉" title="ONT verisi yok" sub="Excel Import ile veri yükleyin"/>;
+
+return (
+<div style={{display:“flex”,flexDirection:“column”,height:“calc(100vh - 120px)”,gap:10}}>
+<SectionTitle title=“ONT LİSTESİ” right={`${filtered.length.toLocaleString("tr-TR")} / ${onts.length.toLocaleString("tr-TR")}`}/>
+<div style={{display:“flex”,gap:8,flexWrap:“wrap”,flexShrink:0}}>
+<input style={{…INP,flex:1,minWidth:180}} placeholder=“Ara: seri no / hizmet no / model…” value={search} onChange={e=>setSearch(e.target.value)}/>
+<select style={{…INP,width:120}} value={cityF}   onChange={e=>setCityF(e.target.value)}>
+{cities.map(c=><option key={c} value={c}>{c===“ALL”?“Tüm Şehir”:c}</option>)}
+</select>
+<select style={{…INP,width:100}} value={vendorF} onChange={e=>setVendorF(e.target.value)}>
+{vendors.map(v=><option key={v} value={v}>{v===“ALL”?“Tüm Vendor”:v}</option>)}
+</select>
+<select style={{…INP,width:130}} value={modelF}  onChange={e=>setModelF(e.target.value)}>
+{models.map(m=><option key={m} value={m}>{m===“ALL”?“Tüm Model”:m}</option>)}
+</select>
+</div>
+<VirtualTable rows={filtered} columns={columns} rowKey={r=>r.seriNo+r.idx} onRowClick={r=>setSelONT({…r,status:ontStatusMap[r.seriNo]||r.status})} emptyMsg=“ONT bulunamadı”/>
+{selONT&&<ONTDetailModal ont={selONT} onClose={()=>setSelONT(null)} onToggleStatus={sn=>{onToggleONT(sn);setSelONT(prev=>prev?{…prev,status:ontStatusMap[sn]===ONTStatus.OFFLINE?ONTStatus.ACTIVE:ONTStatus.OFFLINE}:null);}}/>}
+</div>
+);
+}
+
+// ══════════════════════════════════════════════════════════════
+// ŞEHİR ANALİZİ
+// ══════════════════════════════════════════════════════════════
+function CityAnalysis({olts,onts}) {
+const [selCity,setSelCity]=useState(null);
+const cityStats=useMemo(()=>{
+const map={};
+onts.forEach(o=>{
+if(!map[o.city])map[o.city]={city:o.city,ontCount:0,oltCount:0,vendors:{},models:{}};
+map[o.city].ontCount++;
+map[o.city].vendors[o.marka]=(map[o.city].vendors[o.marka]||0)+1;
+map[o.city].models[o.model]=(map[o.city].models[o.model]||0)+1;
+});
+olts.forEach(o=>{if(map[o.city])map[o.city].oltCount++;});
+return Object.values(map).sort((a,b)=>b.ontCount-a.ontCount);
+},[olts,onts]);
+const selData=selCity?cityStats.find(c=>c.city===selCity):null;
+if(!onts.length) return <EmptyState icon="◎" title="Veri yok" sub="Excel Import ile veri yükleyin"/>;
+return (
+<div>
+<SectionTitle title=“ŞEHİR ANALİZİ” right={`${cityStats.length} şehir`}/>
+<div style={{display:“grid”,gridTemplateColumns:“1fr 1fr”,gap:12}}>
+<Card title="Sıralama" noPad>
+<div style={{maxHeight:500,overflowY:“auto”}}>
+{cityStats.map((c,i)=>{
+const pct=Math.round(c.ontCount/onts.length*100);
+const isSel=selCity===c.city;
+return (
+<div key={c.city} onClick={()=>setSelCity(isSel?null:c.city)}
+style={{padding:“10px 14px”,cursor:“pointer”,background:isSel?T.accentDim:“transparent”,borderBottom:`1px solid ${T.bg3}`,transition:“background 0.1s”}}
+onMouseEnter={e=>{if(!isSel)e.currentTarget.style.background=T.bg3}}
+onMouseLeave={e=>{if(!isSel)e.currentTarget.style.background=“transparent”}}>
+<div style={{display:“flex”,justifyContent:“space-between”,marginBottom:4}}>
+<div style={{display:“flex”,alignItems:“center”,gap:8}}>
+<span style={{fontSize:9,color:i<3?T.danger:T.text3,width:20,textAlign:“right”}}>#{i+1}</span>
+<span style={{fontSize:11,fontWeight:700,color:isSel?T.accent:T.text1}}>{c.city}</span>
+</div>
+<span style={{fontSize:11,color:T.accent,fontWeight:700}}>{c.ontCount.toLocaleString(“tr-TR”)}</span>
+</div>
+<div style={{height:3,borderRadius:2,background:T.bg3}}>
+<div style={{height:“100%”,width:`${pct}%`,background:isSel?T.accent:T.info,borderRadius:2}}/>
+</div>
+<div style={{fontSize:9,color:T.text3,marginTop:3}}>{c.oltCount} OLT · %{pct}</div>
+</div>
+);
+})}
+</div>
+</Card>
+<div>
+{!selData?<EmptyState icon="◎" title="Şehir seçin"/>:(
+<Card title={selData.city}>
+<div style={{display:“grid”,gridTemplateColumns:“1fr 1fr”,gap:8,marginBottom:14}}>
+<StatCard num={selData.ontCount.toLocaleString(“tr-TR”)} label=“ONT” color={T.accent}/>
+<StatCard num={selData.oltCount} label="OLT" color={T.info}/>
+</div>
+<div style={{fontSize:9,color:T.text3,letterSpacing:2,textTransform:“uppercase”,marginBottom:8}}>Vendor Dağılımı</div>
+{Object.entries(selData.vendors).sort((a,b)=>b[1]-a[1]).map(([v,cnt])=>{
+const pct=Math.round(cnt/selData.ontCount*100);
+return (
+<div key={v} style={{marginBottom:8}}>
+<div style={{display:“flex”,justifyContent:“space-between”,fontSize:10,marginBottom:2}}>
+<span style={{color:vColor(v),fontWeight:700}}>{v}</span>
+<span style={{color:T.accent}}>{cnt.toLocaleString(“tr-TR”)} (%{pct})</span>
+</div>
+<div style={{height:4,borderRadius:2,background:T.bg3}}>
+<div style={{height:“100%”,width:`${pct}%`,background:vColor(v),borderRadius:2}}/>
+</div>
+</div>
+);
+})}
+</Card>
+)}
+</div>
+</div>
+</div>
+);
+}
+
+// ══════════════════════════════════════════════════════════════
+// VENDOR ANALİZİ
+// ══════════════════════════════════════════════════════════════
+function VendorAnalysis({onts}) {
+const stats=useMemo(()=>{
+const m={};
+onts.forEach(o=>{
+if(!m[o.marka])m[o.marka]={vendor:o.marka,count:0,models:{},cities:{}};
+m[o.marka].count++;
+m[o.marka].models[o.model]=(m[o.marka].models[o.model]||0)+1;
+m[o.marka].cities[o.city]=(m[o.marka].cities[o.city]||0)+1;
+});
+return Object.values(m).sort((a,b)=>b.count-a.count);
+},[onts]);
+if(!onts.length) return <EmptyState icon="⬡" title="Veri yok" sub="Excel Import ile veri yükleyin"/>;
+return (
+<div>
+<SectionTitle title="MARKA / VENDOR ANALİZİ"/>
+<div style={{display:“grid”,gridTemplateColumns:“repeat(auto-fill,minmax(300px,1fr))”,gap:12}}>
+{stats.map(v=>{
+const pct=Math.round(v.count/onts.length*100);
+const c=vColor(v.vendor);
+return (
+<Card key={v.vendor}>
+<div style={{display:“flex”,justifyContent:“space-between”,alignItems:“flex-start”,marginBottom:12}}>
+<div>
+<div style={{fontSize:16,fontWeight:700,color:c}}>{v.vendor}</div>
+<div style={{fontSize:11,color:T.text1,marginTop:2}}>{v.count.toLocaleString(“tr-TR”)} ONT</div>
+</div>
+<div style={{background:`${c}18`,border:`1px solid ${c}44`,borderRadius:4,padding:“4px 10px”,textAlign:“center”}}>
+<div style={{fontSize:18,fontWeight:700,color:c}}>%{pct}</div>
+</div>
+</div>
+<div style={{height:5,borderRadius:3,background:T.bg3,marginBottom:12}}>
+<div style={{height:“100%”,width:`${pct}%`,background:c,borderRadius:3}}/>
+</div>
+<div style={{fontSize:9,color:T.text3,letterSpacing:1.5,textTransform:“uppercase”,marginBottom:6}}>Modeller</div>
+{Object.entries(v.models).sort((a,b)=>b[1]-a[1]).slice(0,4).map(([m,cnt])=>(
+<div key={m} style={{display:“flex”,justifyContent:“space-between”,fontSize:10,padding:“2px 0”}}>
+<span style={{color:T.text2}}>{m}</span>
+<span style={{color:T.text1,fontWeight:700}}>{cnt.toLocaleString(“tr-TR”)}</span>
+</div>
+))}
+<div style={{fontSize:9,color:T.text3,letterSpacing:1.5,textTransform:“uppercase”,marginBottom:6,marginTop:10}}>Top Şehirler</div>
+{Object.entries(v.cities).sort((a,b)=>b[1]-a[1]).slice(0,4).map(([city,cnt])=>(
+<div key={city} style={{display:“flex”,justifyContent:“space-between”,fontSize:10,padding:“2px 0”}}>
+<span style={{color:T.text2}}>{city}</span>
+<span style={{color:T.text1}}>{cnt.toLocaleString(“tr-TR”)}</span>
+</div>
+))}
+</Card>
+);
+})}
+</div>
+</div>
+);
+}
+
+// ══════════════════════════════════════════════════════════════
+// MAIN APP
+// ══════════════════════════════════════════════════════════════
+export default function App() {
+const [page,     setPage]     = useState(“import”);
+const [sidebar,  setSidebar]  = useState(true);
+const [olts,     setOlts]     = useState([]);
+const [onts,     setOnts]     = useState([]);
+const [launched, setLaunched] = useState(false);
+
+// ONT aç/kapa durumu — global, seriNo → status
+const [ontStatusMap, setOntStatusMap] = useState({});
+
+const handleToggleONT = useCallback((seriNo) => {
+setOntStatusMap(prev => ({
+…prev,
+[seriNo]: prev[seriNo] === ONTStatus.OFFLINE ? ONTStatus.ACTIVE : ONTStatus.OFFLINE,
+}));
+}, []);
+
+const stats = useMemo(()=>({
+totalOLTs:    olts.length,
+totalONTs:    onts.length,
+totalCities:  new Set(onts.map(o=>o.city)).size,
+totalVendors: new Set(onts.map(o=>o.marka)).size,
+offlineCount: Object.values(ontStatusMap).filter(s=>s===ONTStatus.OFFLINE).length,
+}),[olts,onts,ontStatusMap]);
+
+const handleImport = useCallback((result)=>{
+setOlts(result.olts);
+setOnts(result.onts);
+setOntStatusMap({});
+setPage(“dashboard”);
+},[]);
+
+if (!launched) return (
+<div style={{fontFamily:T.font,background:T.bg0,color:T.text1,minHeight:“100vh”,display:“flex”,alignItems:“center”,justifyContent:“center”}}>
+<style>{`@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;700&display=swap');*{box-sizing:border-box;margin:0;padding:0;}@keyframes pulse{0%,100%{opacity:1}50%{opacity:0.4}}@keyframes glow{0%,100%{box-shadow:0 0 20px #00ffd422}50%{box-shadow:0 0 40px #00ffd455}}@keyframes blink{0%,49%{opacity:1}50%,100%{opacity:0}}`}</style>
+<div style={{textAlign:“center”,maxWidth:480,padding:40}}>
+<div style={{width:80,height:80,margin:“0 auto 24px”,position:“relative”}}>
+<div style={{position:“absolute”,inset:0,border:`2px solid ${T.accent}`,borderRadius:16,animation:“glow 3s ease infinite”}}/>
+<div style={{position:“absolute”,inset:0,display:“flex”,alignItems:“center”,justifyContent:“center”,fontSize:32,color:T.accent}}>⬡</div>
+<div style={{position:“absolute”,bottom:-4,right:-4,width:14,height:14,background:T.accent,borderRadius:“50%”,animation:“pulse 2s infinite”}}/>
+</div>
+<div style={{fontSize:10,letterSpacing:6,color:T.accent,textTransform:“uppercase”,marginBottom:6}}>TÜRK TELEKOM</div>
+<div style={{fontSize:26,fontWeight:700,color:T.text0,letterSpacing:2,marginBottom:4}}>GPON<br/><span style={{color:T.accent}}>DIGITAL TWIN</span></div>
+<div style={{fontSize:10,color:T.text3,letterSpacing:3,marginBottom:28,textTransform:“uppercase”}}>VSEBA Network Analytics v3.1</div>
+<div style={{display:“grid”,gridTemplateColumns:“1fr 1fr 1fr”,gap:1,background:T.border,borderRadius:8,overflow:“hidden”,marginBottom:28}}>
+{[[“586”,“OLT Kapasitesi”],[“200K”,“ONT Kapasitesi”],[“81”,“Şehir”]].map(([n,l])=>(
+<div key={l} style={{background:T.bg1,padding:“12px 8px”,textAlign:“center”}}>
+<div style={{fontSize:18,fontWeight:700,color:T.accent}}>{n}</div>
+<div style={{fontSize:9,color:T.text3,letterSpacing:1,marginTop:2,textTransform:“uppercase”}}>{l}</div>
+</div>
+))}
+</div>
+<button onClick={()=>setLaunched(true)} style={{background:`${T.accent}18`,border:`1px solid ${T.accent}`,color:T.accent,padding:“14px 48px”,borderRadius:8,cursor:“pointer”,fontFamily:T.font,fontSize:13,fontWeight:700,letterSpacing:4,textTransform:“uppercase”,width:“100%”,animation:“glow 3s ease infinite”}}
+onMouseEnter={e=>e.currentTarget.style.background=`${T.accent}33`}
+onMouseLeave={e=>e.currentTarget.style.background=`${T.accent}18`}>
+▶   SİSTEMİ BAŞLAT
+</button>
+<div style={{marginTop:16,fontSize:9,color:T.text3,letterSpacing:2}}>
+<span style={{animation:“blink 1s step-end infinite”}}>█</span>{” “}VSEBA v3.1 · TOPOLOGY + ONT CONTROL READY
+</div>
+</div>
+</div>
+);
+
+return (
+<div style={{fontFamily:T.font,background:T.bg0,color:T.text1,minHeight:“100vh”,display:“flex”,flexDirection:“column”}}>
+<style>{`@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;700&display=swap');*{box-sizing:border-box;margin:0;padding:0;}::-webkit-scrollbar{width:5px;height:5px;}::-webkit-scrollbar-track{background:${T.bg1};}::-webkit-scrollbar-thumb{background:${T.border};border-radius:3px;}@keyframes pulse{0%,100%{opacity:1}50%{opacity:0.25}}@keyframes fadeIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}select option{background:${T.bg2};}`}</style>
+
+```
+  <Header stats={stats} onMenuToggle={()=>setSidebar(v=>!v)} sidebarOpen={sidebar}/>
+
+  <div style={{display:"flex",flex:1,overflow:"hidden"}}>
+    <Sidebar page={page} setPage={setPage} stats={stats} open={sidebar}/>
+    <main key={page} style={{flex:1,padding:18,overflowY:"auto",animation:"fadeIn 0.18s ease"}}>
+      {page==="import"    && <ImportPanel onImport={handleImport} currentStats={stats}/>}
+      {page==="dashboard" && <Dashboard olts={olts} onts={onts} ontStatusMap={ontStatusMap}/>}
+      {page==="topology"  && <TopologyPanel olts={olts} onts={onts} ontStatusMap={ontStatusMap} onToggleONT={handleToggleONT}/>}
+      {page==="olts"      && <OLTList olts={olts} onts={onts}/>}
+      {page==="onts"      && <ONTList onts={onts} ontStatusMap={ontStatusMap} onToggleONT={handleToggleONT}/>}
+      {page==="city"      && <CityAnalysis olts={olts} onts={onts}/>}
+      {page==="vendor"    && <VendorAnalysis onts={onts}/>}
+    </main>
+  </div>
+</div>
+```
+
+);
+}
